@@ -1,6 +1,7 @@
 /*
  * SPDX-FileCopyrightText: © 2017-2025 Istari Digital, Inc.
  * SPDX-License-Identifier: Apache-2.0
+ * Modified in 2026 by the Norca contributors, see NORCA.md.
  */
 
 package badger
@@ -441,10 +442,10 @@ func (db *DB) MaxVersion() uint64 {
 	db.lock.Lock()
 	// In read only mode, we do not create new mem table.
 	if !db.opt.ReadOnly {
-		update(db.mt.maxVersion)
+		update(db.mt.maxVersion.Load())
 	}
 	for _, mt := range db.imm {
-		update(mt.maxVersion)
+		update(mt.maxVersion.Load())
 	}
 	db.lock.Unlock()
 	for _, ti := range db.Tables() {
@@ -828,6 +829,9 @@ func (db *DB) writeToLSM(b *request) error {
 	if !db.opt.InMemory && len(b.Ptrs) != len(b.Entries) {
 		return fmt.Errorf("Ptrs and Entries don't match: %+v", b)
 	}
+	if err := db.mt.reserve(b.Entries, db.valueThreshold()); err != nil {
+		return err
+	}
 
 	for i, entry := range b.Entries {
 		var err error
@@ -1042,13 +1046,18 @@ var errNoRoom = errors.New("No room for write")
 // ensureRoomForWrite is always called serially. It blocks (without busy-polling)
 // until the current memtable can be flushed, i.e. until flushChan has room.
 func (db *DB) ensureRoomForWrite() error {
-	var err error
 	db.lock.Lock()
 	defer db.lock.Unlock()
 
 	y.AssertTrue(db.mt != nil) // A nil mt indicates that DB is being closed.
 	if !db.mt.isFull() {
 		return nil
+	}
+	// The new memtable comes first: when it can't be created, for example on a full
+	// disk, the write fails, and the next one finds the old memtable and tries again.
+	next, err := db.newMemTable()
+	if err != nil {
+		return y.Wrapf(err, "cannot create new mem table")
 	}
 
 	for {
@@ -1058,10 +1067,7 @@ func (db *DB) ensureRoomForWrite() error {
 				db.mt.sl.MemSize(), len(db.flushChan))
 			// We manage to push this task. Let's modify imm.
 			db.imm = append(db.imm, db.mt)
-			db.mt, err = db.newMemTable()
-			if err != nil {
-				return y.Wrapf(err, "cannot create new mem table")
-			}
+			db.mt = next
 			// New memtable is empty. We certainly have room.
 			return nil
 		default:
@@ -1082,6 +1088,7 @@ func (db *DB) ensureRoomForWrite() error {
 			// drain, so waiting for room is safe and cannot deadlock). This matches
 			// the pre-cond behavior, which looped until the push succeeded.
 			if db.IsClosed() {
+				next.DecrRef()
 				return errNoRoom
 			}
 			db.flushCond.Wait()
@@ -1865,26 +1872,26 @@ func (db *DB) DropPrefix(prefixes ...[]byte) error {
 	db.lock.Lock()
 	defer db.lock.Unlock()
 
-	db.imm = append(db.imm, db.mt)
-	for _, memtable := range db.imm {
-		if memtable.sl.Empty() {
-			memtable.DecrRef()
-			continue
-		}
-		db.opt.Debugf("Flushing memtable")
-		if err := db.handleMemTableFlush(memtable, filtered); err != nil {
-			db.opt.Errorf("While trying to flush memtable: %v", err)
-			return err
-		}
-		memtable.DecrRef()
-	}
-	db.stopCompactions()
-	defer db.startCompactions()
-	db.imm = db.imm[:0]
-	db.mt, err = db.newMemTable()
+	// prepareToDrop flushed the memtables of db.imm. The current one is replaced only
+	// after its flush: when there is no space for the new memtable or the table, it
+	// stays as it was.
+	y.AssertTrue(len(db.imm) == 0)
+	next, err := db.newMemTable()
 	if err != nil {
 		return y.Wrapf(err, "cannot create new mem table")
 	}
+	if !db.mt.sl.Empty() {
+		db.opt.Debugf("Flushing memtable")
+		if err := db.handleMemTableFlush(db.mt, filtered); err != nil {
+			db.opt.Errorf("While trying to flush memtable: %v", err)
+			next.DecrRef()
+			return err
+		}
+	}
+	db.mt.DecrRef()
+	db.mt = next
+	db.stopCompactions()
+	defer db.startCompactions()
 
 	// Drop prefixes from the levels.
 	if err := db.lc.dropPrefixes(filtered); err != nil {

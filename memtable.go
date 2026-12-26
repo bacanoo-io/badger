@@ -1,6 +1,7 @@
 /*
  * SPDX-FileCopyrightText: © 2017-2025 Istari Digital, Inc.
  * SPDX-License-Identifier: Apache-2.0
+ * Modified in 2026 by the Norca contributors, see NORCA.md.
  */
 
 package badger
@@ -22,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/dgraph-io/badger/v4/internal/mmap"
 	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/skl"
 	"github.com/dgraph-io/badger/v4/y"
@@ -35,7 +37,7 @@ type memTable struct {
 	// TODO: Give skiplist z.Calloc'd []byte.
 	sl         *skl.Skiplist
 	wal        *logFile
-	maxVersion uint64
+	maxVersion atomic.Uint64 // set by the write goroutine, read by MaxVersion
 	opt        Options
 	buf        *bytes.Buffer
 }
@@ -104,7 +106,7 @@ func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 	}
 	// We don't need to create the wal for the skiplist in in-memory mode so return the mt.
 	if db.opt.InMemory {
-		return mt, z.NewFile
+		return mt, mmap.NewFile
 	}
 
 	mt.wal = &logFile{
@@ -115,7 +117,7 @@ func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 		opt:      db.opt,
 	}
 	lerr := mt.wal.open(filepath, flags, 2*db.opt.MemTableSize)
-	if lerr != z.NewFile && lerr != nil {
+	if lerr != mmap.NewFile && lerr != nil {
 		return nil, y.Wrapf(lerr, "While opening memtable: %s", filepath)
 	}
 
@@ -127,7 +129,7 @@ func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 		}
 	}
 
-	if lerr == z.NewFile {
+	if lerr == mmap.NewFile {
 		return mt, lerr
 	}
 	err := mt.UpdateSkipList()
@@ -136,7 +138,7 @@ func (db *DB) openMemTable(fid, flags int) (*memTable, error) {
 
 func (db *DB) newMemTable() (*memTable, error) {
 	mt, err := db.openMemTable(db.nextMemFid, os.O_CREATE|os.O_RDWR)
-	if err == z.NewFile {
+	if err == mmap.NewFile {
 		db.nextMemFid++
 		return mt, nil
 	}
@@ -191,8 +193,8 @@ func (mt *memTable) Put(key []byte, value y.ValueStruct) error {
 
 	// Write to skiplist and update maxVersion encountered.
 	mt.sl.Put(key, value)
-	if ts := y.ParseTs(entry.Key); ts > mt.maxVersion {
-		mt.maxVersion = ts
+	if ts := y.ParseTs(entry.Key); ts > mt.maxVersion.Load() {
+		mt.maxVersion.Store(ts)
 	}
 	y.NumBytesWrittenToL0Add(mt.opt.MetricsEnabled, entry.estimateSizeAndSetThreshold(mt.opt.ValueThreshold))
 	return nil
@@ -229,8 +231,8 @@ func (mt *memTable) replayFunction(opt Options) func(Entry, valuePointer) error 
 			opt.Debugf("First key=%q\n", e.Key)
 		}
 		first = false
-		if ts := y.ParseTs(e.Key); ts > mt.maxVersion {
-			mt.maxVersion = ts
+		if ts := y.ParseTs(e.Key); ts > mt.maxVersion.Load() {
+			mt.maxVersion.Store(ts)
 		}
 		v := y.ValueStruct{
 			Value:     e.Value,
@@ -247,7 +249,7 @@ func (mt *memTable) replayFunction(opt Options) func(Entry, valuePointer) error 
 }
 
 type logFile struct {
-	*z.MmapFile
+	*mmap.MmapFile
 	path string
 	// This is a lock on the log file. It guards the fd’s value, the file’s
 	// existence and the file’s memory map.
@@ -319,6 +321,24 @@ func (lf *logFile) encodeEntry(buf *bytes.Buffer, e *Entry, offset uint32) (int,
 	y.Check2(buf.Write(crcBuf[:]))
 	// return encoded length.
 	return len(headerEnc[:sz]) + len(e.Key) + len(e.Value) + len(crcBuf), nil
+}
+
+// reserve gets the space on the disk for the entries of a request. It comes before
+// the first of them: the replay of the log ends at a transaction that is not
+// complete, and would lose the later ones.
+func (mt *memTable) reserve(entries []*Entry, threshold int64) error {
+	if mt.wal == nil {
+		return nil
+	}
+	size := int64(maxHeaderSize) // of the next entry, which is zeroed
+	for _, e := range entries {
+		value := int64(vptrSize)
+		if e.skipVlogAndSetThreshold(threshold) {
+			value = int64(len(e.Value))
+		}
+		size += maxHeaderSize + int64(len(e.Key)) + value + crc32.Size
+	}
+	return mt.wal.Reserve(int64(mt.wal.writeAt) + size)
 }
 
 func (lf *logFile) writeEntry(buf *bytes.Buffer, e *Entry, opt Options) error {
@@ -535,10 +555,10 @@ func (lf *logFile) zeroNextEntry() {
 }
 
 func (lf *logFile) open(path string, flags int, fsize int64) error {
-	mf, ferr := z.OpenMmapFile(path, flags, int(fsize))
+	mf, ferr := mmap.OpenGrowingFile(path, flags, int(fsize))
 	lf.MmapFile = mf
 
-	if ferr == z.NewFile {
+	if ferr == mmap.NewFile {
 		if err := lf.bootstrap(); err != nil {
 			os.Remove(path)
 			return err

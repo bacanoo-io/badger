@@ -1,6 +1,7 @@
 /*
  * SPDX-FileCopyrightText: © 2017-2025 Istari Digital, Inc.
  * SPDX-License-Identifier: Apache-2.0
+ * Modified in 2026 by the Norca contributors, see NORCA.md.
  */
 
 package badger
@@ -24,6 +25,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 
+	"github.com/dgraph-io/badger/v4/internal/mmap"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2/z"
 )
@@ -534,7 +536,7 @@ func (vlog *valueLog) createVlogFile() (*logFile, error) {
 		opt:      vlog.opt,
 	}
 	err := lf.open(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 2*vlog.opt.ValueLogFileSize)
-	if err != z.NewFile && err != nil {
+	if err != mmap.NewFile && err != nil {
 		return nil, err
 	}
 
@@ -814,7 +816,7 @@ func estimateRequestSize(req *request) uint64 {
 }
 
 // write is thread-unsafe by design and should not be called concurrently.
-func (vlog *valueLog) write(reqs []*request) error {
+func (vlog *valueLog) write(reqs []*request) (err error) {
 	if vlog.db.opt.InMemory {
 		return nil
 	}
@@ -831,8 +833,9 @@ func (vlog *valueLog) write(reqs []*request) error {
 
 	defer func() {
 		if vlog.opt.SyncWrites {
-			if err := curlf.Sync(); err != nil {
-				vlog.opt.Errorf("Error while curlf sync: %v\n", err)
+			// An entry that may not be on the disk must not be acknowledged.
+			if serr := curlf.Sync(); serr != nil {
+				err = errors.Join(err, y.Wrapf(serr, "while syncing value log: %q", curlf.path))
 			}
 		}
 	}()
@@ -843,7 +846,8 @@ func (vlog *valueLog) write(reqs []*request) error {
 		}
 
 		n := uint32(buf.Len())
-		endOffset := vlog.writableLogOffset.Add(n)
+		start := vlog.woffset()
+		endOffset := start + n
 		// Increase the file size if we cannot accommodate this entry.
 		// [Aman] Should this be >= or just >? Doesn't make sense to extend the file if it big enough already.
 		if int(endOffset) >= len(curlf.Data) {
@@ -851,10 +855,14 @@ func (vlog *valueLog) write(reqs []*request) error {
 				return err
 			}
 		}
-
-		start := int(endOffset - n)
+		if err := curlf.Reserve(int64(endOffset)); err != nil {
+			return err
+		}
 		y.AssertTrue(copy(curlf.Data[start:], buf.Bytes()) == int(n))
 
+		// The offset moves only now: a gap would hide the entries after it from
+		// the garbage collection.
+		vlog.writableLogOffset.Store(endOffset)
 		curlf.size.Store(endOffset)
 		return nil
 	}

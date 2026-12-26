@@ -1,6 +1,7 @@
 /*
  * SPDX-FileCopyrightText: © 2017-2025 Istari Digital, Inc.
  * SPDX-License-Identifier: Apache-2.0
+ * Modified in 2026 by the Norca contributors, see NORCA.md.
  */
 
 package table
@@ -21,10 +22,10 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dgraph-io/badger/v4/internal/mmap"
 	"github.com/dgraph-io/badger/v4/options"
 	"github.com/dgraph-io/badger/v4/y"
 	"github.com/dgraph-io/ristretto/v2"
-	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 func key(prefix string, i int) string {
@@ -927,7 +928,7 @@ func TestInMemoryTableBlockErrorNoPanic(t *testing.T) {
 
 func TestInMemoryTableFilename(t *testing.T) {
 	tbl := &Table{
-		MmapFile: &z.MmapFile{Data: []byte{}, Fd: nil},
+		MmapFile: &mmap.MmapFile{Data: []byte{}, Fd: nil},
 		id:       777,
 		opt:      &Options{},
 	}

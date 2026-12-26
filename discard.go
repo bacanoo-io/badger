@@ -1,6 +1,7 @@
 /*
  * SPDX-FileCopyrightText: © 2017-2025 Istari Digital, Inc.
  * SPDX-License-Identifier: Apache-2.0
+ * Modified in 2026 by the Norca contributors, see NORCA.md.
  */
 
 package badger
@@ -12,8 +13,8 @@ import (
 	"sort"
 	"sync"
 
+	"github.com/dgraph-io/badger/v4/internal/mmap"
 	"github.com/dgraph-io/badger/v4/y"
-	"github.com/dgraph-io/ristretto/v2/z"
 )
 
 // discardStats keeps track of the amount of data that could be discarded for
@@ -21,7 +22,7 @@ import (
 type discardStats struct {
 	sync.Mutex
 
-	*z.MmapFile
+	*mmap.MmapFile
 	opt           Options
 	nextEmptySlot int
 }
@@ -32,12 +33,12 @@ func InitDiscardStats(opt Options) (*discardStats, error) {
 	fname := filepath.Join(opt.ValueDir, discardFname)
 
 	// 1MB file can store 65.536 discard entries. Each entry is 16 bytes.
-	mf, err := z.OpenMmapFile(fname, os.O_CREATE|os.O_RDWR, 1<<20)
+	mf, err := mmap.OpenMmapFile(fname, os.O_CREATE|os.O_RDWR, 1<<20)
 	lf := &discardStats{
 		MmapFile: mf,
 		opt:      opt,
 	}
-	if err == z.NewFile {
+	if err == mmap.NewFile {
 		// We don't need to zero out the entire 1MB.
 		lf.zeroOut()
 
