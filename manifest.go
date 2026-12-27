@@ -85,6 +85,11 @@ type manifestFile struct {
 
 	// Used to indicate if badger was opened in InMemory mode.
 	inMemory bool
+
+	// incomplete is set when the last entry of the file is not complete. It begins at
+	// incompleteAt.
+	incomplete   bool
+	incompleteAt int64
 }
 
 const (
@@ -161,14 +166,8 @@ func helpOpenOrCreateManifestFile(dir string, readOnly bool, extMagic uint16,
 		return nil, Manifest{}, err
 	}
 
-	if !readOnly {
-		// Truncate file so we don't have a half-written entry at the end.
-		if err := fp.Truncate(truncOffset); err != nil {
-			_ = fp.Close()
-			return nil, Manifest{}, err
-		}
-	}
-	if _, err = fp.Seek(0, io.SeekEnd); err != nil {
+	size, err := fp.Seek(0, io.SeekEnd)
+	if err != nil {
 		_ = fp.Close()
 		return nil, Manifest{}, err
 	}
@@ -179,8 +178,26 @@ func helpOpenOrCreateManifestFile(dir string, readOnly bool, extMagic uint16,
 		externalMagic:             extMagic,
 		manifest:                  manifest.clone(opt),
 		deletionsRewriteThreshold: deletionsThreshold,
+		incomplete:                truncOffset < size,
+		incompleteAt:              truncOffset,
 	}
 	return mf, manifest, nil
+}
+
+// cutIncomplete truncates the file so we don't have a half-written entry at the end. It is
+// called once the tables are known to be those of the entries before (checkLostTables).
+func (mf *manifestFile) cutIncomplete() error {
+	if !mf.incomplete {
+		return nil
+	}
+	if err := mf.fp.Truncate(mf.incompleteAt); err != nil {
+		return err
+	}
+	if _, err := mf.fp.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
+	mf.incomplete = false
+	return nil
 }
 
 func (mf *manifestFile) close() error {

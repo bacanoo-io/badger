@@ -1,9 +1,9 @@
 # Changes for Norca
 
 This branch is Badger v4.9.6 with the changes that Norca needs for its Raft log and
-its client state. Each of them is about writes that must not be lost, or a process
-that must not end, when the disk is full. Tests: `full_disk_linux_test.go`,
-`internal/mmap/*_test.go`.
+its client state. Each of them is about data that must not be lost, or a process
+that must not end, when the disk is full or a file is damaged. Tests:
+`full_disk_linux_test.go`, `damaged_files_test.go`, `internal/mmap/*_test.go`.
 
 - `internal/mmap` has the code for memory-mapped files of
   [Ristretto](https://github.com/dgraph-io/ristretto) v2.2.0 (`z/file*.go`,
@@ -22,3 +22,12 @@ that must not end, when the disk is full. Tests: `full_disk_linux_test.go`,
   next writes.
 - A failed sync of the value log is returned to the writer, not only logged.
 - `memTable.maxVersion` is atomic: `MaxVersion` reads it while it is written.
+- A table file that is damaged or lacks a part gives an error of `Open` that names
+  the file. Before, the process ended.
+- A manifest that lacks a part of its last entry is accepted only when no table is
+  there with data that is newer than that of the tables it names and of the logs of the
+  memtables. A process that ends while it writes an entry leaves none. Such a table
+  means that the manifest has lost more, and `Open` returns an error and changes
+  nothing. Before, it removed the table and opened the rest, which could be an empty
+  database. This needs `SyncWrites`. A manifest that ends exactly after an entry is
+  not recognized.

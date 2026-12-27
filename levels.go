@@ -15,6 +15,7 @@ import (
 	"math"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/dgraph-io/badger/v4/internal/mmap"
+	"github.com/dgraph-io/badger/v4/options"
 	"github.com/dgraph-io/badger/v4/pb"
 	"github.com/dgraph-io/badger/v4/table"
 	"github.com/dgraph-io/badger/v4/y"
@@ -67,6 +69,71 @@ func revertToManifest(kv *DB, mf *Manifest, idMap map[uint64]struct{}) error {
 	return nil
 }
 
+// checkLostTables looks at the tables that the manifest does not name, when its last entry is
+// not complete. A process that ends while it writes an entry leaves such tables, and their
+// data is still where it came from: in the log of a memtable, or in older tables. A table with
+// data that is newer than all of that was named once: the manifest has lost more than its
+// last entry, and to go on would remove the table and its data without a word.
+func checkLostTables(db *DB, mf *Manifest, idMap map[uint64]struct{}) error {
+	if !db.opt.SyncWrites {
+		return nil // the log of a memtable can have less than its table
+	}
+	maxVersion := func(id uint64, tf TableManifest) (uint64, error) {
+		dk, err := db.registry.DataKey(tf.KeyID)
+		if err != nil {
+			return 0, err
+		}
+		topt := buildTableOptions(db)
+		topt.Compression, topt.DataKey = tf.Compression, dk
+		file, err := mmap.OpenMmapFile(table.NewFilename(id, db.opt.Dir), db.opt.getFileFlags(), 0)
+		if err != nil {
+			return 0, err
+		}
+		t, err := table.OpenTable(file, topt)
+		if err != nil {
+			_ = file.Close(-1)
+			return 0, err
+		}
+		defer func() { _ = t.Close(-1) }()
+		return t.MaxVersion(), nil
+	}
+
+	var known uint64
+	for _, mt := range db.imm {
+		known = max(known, mt.maxVersion.Load())
+	}
+	for id, tf := range mf.Tables {
+		if _, ok := idMap[id]; !ok {
+			continue // revertToManifest refuses it
+		}
+		version, err := maxVersion(id, tf)
+		if err != nil {
+			return y.Wrapf(err, "Opening table %d", id)
+		}
+		known = max(known, version)
+	}
+
+	for id := range idMap {
+		if _, ok := mf.Tables[id]; ok {
+			continue
+		}
+		// How its blocks are compressed was in the entry that is lost.
+		var version uint64
+		for _, compression := range []options.CompressionType{db.opt.Compression, options.Snappy, options.ZSTD, options.None} {
+			var err error
+			if version, err = maxVersion(id, TableManifest{Compression: compression}); err == nil {
+				break
+			}
+		}
+		// It cannot be opened, and has version 0, if the process ended while it wrote it.
+		if version > known {
+			return fmt.Errorf("%s has lost its end: %s has data that is newer than all the tables that it names",
+				filepath.Join(db.opt.Dir, ManifestFilename), table.NewFilename(id, db.opt.Dir))
+		}
+	}
+	return nil
+}
+
 func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 	y.AssertTrue(db.opt.NumLevelZeroTablesStall > db.opt.NumLevelZeroTables)
 	s := &levelsController{
@@ -85,7 +152,18 @@ func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 		return s, nil
 	}
 	// Compare manifest against directory, check for existent/non-existent files, and remove.
-	if err := revertToManifest(db, mf, getIDMap(db.opt.Dir)); err != nil {
+	idMap := getIDMap(db.opt.Dir)
+	if db.manifest != nil && db.manifest.incomplete {
+		if err := checkLostTables(db, mf, idMap); err != nil {
+			return nil, err
+		}
+		if !db.opt.ReadOnly {
+			if err := db.manifest.cutIncomplete(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := revertToManifest(db, mf, idMap); err != nil {
 		return nil, err
 	}
 
@@ -141,6 +219,7 @@ func newLevelsController(db *DB, mf *Manifest) (*levelsController, error) {
 			}
 			t, err := table.OpenTable(mf, topt)
 			if err != nil {
+				_ = mf.Close(-1)
 				if strings.HasPrefix(err.Error(), "CHECKSUM_MISMATCH:") {
 					db.opt.Errorf(err.Error())
 					db.opt.Errorf("Ignoring table %s", mf.Fd.Name())

@@ -333,62 +333,21 @@ func OpenInMemoryTable(data []byte, id uint64, opt *Options) (*Table, error) {
 	return t, nil
 }
 
-func (t *Table) initBiggestAndSmallest() error {
-	// This defer will help gathering debugging info in case initIndex crashes.
+func (t *Table) initBiggestAndSmallest() (err error) {
+	// A file that lost a part can have any number where a length or an offset should be.
 	defer func() {
 		if r := recover(); r != nil {
-			// Use defer for printing info because there may be an intermediate panic.
-			var debugBuf bytes.Buffer
-			defer func() {
-				panic(fmt.Sprintf("%s\n== Recovered ==\n", debugBuf.String()))
-			}()
-
 			// Get the count of null bytes at the end of file. This is to make sure if there was an
 			// issue with mmap sync or file copy.
 			count := 0
-			for i := len(t.Data) - 1; i >= 0; i-- {
-				if t.Data[i] != 0 {
-					break
-				}
+			for i := len(t.Data) - 1; i >= 0 && t.Data[i] == 0; i-- {
 				count++
 			}
-
-			fmt.Fprintf(&debugBuf, "\n== Recovering from initIndex crash ==\n")
-			fmt.Fprintf(&debugBuf, "File Info: [ID: %d, Size: %d, Zeros: %d]\n",
-				t.id, t.tableSize, count)
-
-			fmt.Fprintf(&debugBuf, "isEnrypted: %v ", t.shouldDecrypt())
-
-			readPos := t.tableSize
-
-			// Read checksum size.
-			readPos -= 4
-			buf := t.readNoFail(readPos, 4)
-			checksumLen := int(y.BytesToU32(buf))
-			fmt.Fprintf(&debugBuf, "checksumLen: %d ", checksumLen)
-
-			// Read checksum.
-			checksum := &pb.Checksum{}
-			readPos -= checksumLen
-			buf = t.readNoFail(readPos, checksumLen)
-			_ = proto.Unmarshal(buf, checksum)
-			fmt.Fprintf(&debugBuf, "checksum: %+v ", checksum)
-
-			// Read index size from the footer.
-			readPos -= 4
-			buf = t.readNoFail(readPos, 4)
-			indexLen := int(y.BytesToU32(buf))
-			fmt.Fprintf(&debugBuf, "indexLen: %d ", indexLen)
-
-			// Read index.
-			readPos -= t.indexLen
-			t.indexStart = readPos
-			indexData := t.readNoFail(readPos, t.indexLen)
-			fmt.Fprintf(&debugBuf, "index: %v ", indexData)
+			err = fmt.Errorf("table %s is damaged or not complete [size: %d, zeros at the end: %d]: %v",
+				t.Filename(), t.tableSize, count, r)
 		}
 	}()
 
-	var err error
 	var ko *fb.BlockOffset
 	if ko, err = t.initIndex(); err != nil {
 		return y.Wrapf(err, "failed to read index.")
@@ -423,7 +382,10 @@ func (t *Table) initIndex() (*fb.BlockOffset, error) {
 
 	// Read checksum len from the last 4 bytes.
 	readPos -= 4
-	buf := t.readNoFail(readPos, 4)
+	buf, err := t.read(readPos, 4)
+	if err != nil {
+		return nil, y.Wrapf(err, "while reading the length of the checksum")
+	}
 	checksumLen := int(y.BytesToU32(buf))
 	if checksumLen < 0 {
 		return nil, errors.New("checksum length less than zero. Data corrupted")
@@ -432,20 +394,27 @@ func (t *Table) initIndex() (*fb.BlockOffset, error) {
 	// Read checksum.
 	expectedChk := &pb.Checksum{}
 	readPos -= checksumLen
-	buf = t.readNoFail(readPos, checksumLen)
+	if buf, err = t.read(readPos, checksumLen); err != nil {
+		return nil, y.Wrapf(err, "while reading the checksum")
+	}
 	if err := proto.Unmarshal(buf, expectedChk); err != nil {
 		return nil, err
 	}
 
 	// Read index size from the footer.
 	readPos -= 4
-	buf = t.readNoFail(readPos, 4)
+	if buf, err = t.read(readPos, 4); err != nil {
+		return nil, y.Wrapf(err, "while reading the length of the index")
+	}
 	t.indexLen = int(y.BytesToU32(buf))
 
 	// Read index.
 	readPos -= t.indexLen
 	t.indexStart = readPos
-	data := t.readNoFail(readPos, t.indexLen)
+	data, err := t.read(readPos, t.indexLen)
+	if err != nil {
+		return nil, y.Wrapf(err, "while reading the index")
+	}
 
 	if err := y.VerifyChecksum(data, expectedChk); err != nil {
 		return nil, y.Wrapf(err, "failed to verify checksum for table: %s", t.Filename())
@@ -471,7 +440,9 @@ func (t *Table) initIndex() (*fb.BlockOffset, error) {
 	t.hasBloomFilter = len(index.BloomFilterBytes()) > 0
 
 	var bo fb.BlockOffset
-	y.AssertTrue(index.Offsets(&bo, 0))
+	if !index.Offsets(&bo, 0) {
+		return nil, fmt.Errorf("the index of table %s names no block", t.Filename())
+	}
 	return &bo, nil
 }
 
